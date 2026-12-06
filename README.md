@@ -291,7 +291,7 @@ pipelines:
           # OpenCDC collection), matching the Postgres connector's convention.
           # Type: string
           # Required: no
-          table: "{{ index .Metadata "opencdc.collection" }}"
+          table: "{{ index .Metadata \"opencdc.collection\" }}"
           # VectorColumn is the name of the pgvector `vector` column on the
           # target table.
           # Type: string
