@@ -16,6 +16,7 @@ package internal_test
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/conduitio/conduit-connector-pgvector/internal"
@@ -108,4 +109,27 @@ func TestFormatVector_ParseVectorText_RoundTrip(t *testing.T) {
 	got, err := internal.ParseVectorText(internal.FormatVector(want))
 	is.NoErr(err)
 	is.Equal(got, want)
+}
+
+func TestFirstNonFinite(t *testing.T) {
+	nan, inf := float32(math.NaN()), float32(math.Inf(1))
+	for name, tc := range map[string]struct {
+		vec  []float32
+		idx  int
+		want bool
+	}{
+		"finite":       {[]float32{0, 1, -1, math.MaxFloat32}, -1, false},
+		"empty":        {nil, -1, false},
+		"nan first":    {[]float32{nan, 1}, 0, true},
+		"inf middle":   {[]float32{1, inf, 2}, 1, true},
+		"-inf last":    {[]float32{1, 2, -inf}, 2, true},
+		"first of two": {[]float32{1, nan, inf}, 1, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			idx, bad := internal.FirstNonFinite(tc.vec)
+			if idx != tc.idx || bad != tc.want {
+				t.Fatalf("got (%d, %v), want (%d, %v)", idx, bad, tc.idx, tc.want)
+			}
+		})
+	}
 }

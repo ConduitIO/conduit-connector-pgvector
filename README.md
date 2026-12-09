@@ -38,12 +38,75 @@ The destination connector writes embedding records into a pgvector table.
 | `Record.Payload.After[vectorField]` (a numeric array) | the `vectorColumn` (a `vector(N)` column) |
 | `Record.Metadata` | the `metadataColumn` (`jsonb`), if configured |
 | `Record.Metadata[sourceKeyMetadataKey]` (default `ai.chunk.source_key`) | the `sourceKeyColumn` (`text`, default `source_key`), if configured — the delete-fan-out match key |
+| `Record.Payload.After[textField]` (default `text`, a string) | the `textColumn` (`text`), if configured — the chunk text, so a retrieved chunk can be shown without a join |
+| `Record.Metadata[chunkIndexMetadataKey]` (default `ai.chunk.index`) | the `chunkIndexColumn` (`int`, default `chunk_index`) |
+| `Record.Metadata[chunkCountMetadataKey]` (default `ai.chunk.count`) | not stored; drives the stale-chunk sweep below |
 
 The chunking processor tags every chunk record with this metadata contract
 (`ai.chunk.id`, `ai.chunk.source_key`, plus offset/index/length fields not used
 by this connector), and the embedding processor preserves it. Both metadata
 keys are configurable so records written outside the canonical chunking
 pipeline can still supply equivalent values under different keys.
+
+### Stale chunks: the sweep (fail closed)
+
+A document that is edited from 10 chunks to 7 must not leave chunks 7 to 9 in the
+index, retrievable and wrong. The `ai.chunk` processor therefore emits
+`ai.chunk.count` (the number of chunks the document produced) and this connector,
+in the **same transaction** as the upserts of a `Write` call, runs
+
+```sql
+DELETE FROM <table> WHERE <sourceKeyColumn> = $1
+  AND <chunkIndexColumn> IS NOT NULL AND <chunkIndexColumn> >= $2   -- $2 = ai.chunk.count
+```
+
+once per document, after its last upsert in the call. The upserts and the delete
+commit together or not at all; if the delete fails the new chunks roll back too
+and the call returns `n = 0`. Rows whose `chunk_index` is `NULL` are never deleted
+by the sweep.
+
+Consequences, all deliberate:
+
+- A record with a chunk index but no `ai.chunk.count` is refused with
+  `ai.vector_missing_chunk_count` and the pipeline stops (**upgrade `ai.chunk` first**).
+  The loud opt-out is `sweep.allowStale: true`, which logs a warning on every start
+  and accepts stale chunks.
+- `chunk_index` must exist on the table, or Open fails with
+  `pgvector.chunk_index_column_missing`. For an existing table:
+  `ALTER TABLE docs ADD COLUMN chunk_index int;`
+- Rows written before the column existed have `chunk_index IS NULL`. Open refuses
+  with `pgvector.legacy_rows_unindexed`, names the count, lists rows whose id is not
+  `<source_key>:<index>`, and prints a deterministic backfill statement
+  (`UPDATE ... SET chunk_index = substring(id from length(source_key) + 2)::int ...`).
+  Run it, restart. The connector does not rewrite rows it did not write.
+- Templated (per-record) table names cannot be checked at Open. Each resolved table
+  gets the same text-column, chunk-index-column and legacy-row checks before its first
+  write (cached per table), and a failure is the same coded error on that record.
+- A document emptied to zero chunks produces no chunk records at all in
+  `ai.chunk`, so the sweep has nothing to act on: see the `ai.chunk` README.
+
+### Chunk text
+
+Set `textColumn` (for example `text`, with `ALTER TABLE docs ADD COLUMN text text;`)
+to store the chunk text, read from the payload field `textField` (default `text`,
+the `ai.chunk` default output field). With `textColumn` set, a record without a
+string at `textField` is refused with `pgvector.missing_text_field`.
+
+### Bad records in a batch
+
+Every record is validated before anything is written. At the first invalid record
+(a NaN or infinite vector element, `ai.vector_not_finite`; a wrong dimension; a
+missing key, text or chunk metadata) the records before it are written in one
+transaction and `Write` returns their count with that record's coded error. The SDK
+acks the written prefix and nacks the rest with that one error. What you see:
+
+- **Default DLQ policy:** the pipeline stops on the bad record, and after a restart
+  stops on the same record again until it is fixed or removed.
+- **DLQ window/threshold above zero:** the bad record is dead-lettered, and so are the
+  valid records behind it in the batch, each carrying the bad record's error. They
+  were not written. Nothing is silently lost, but those DLQ entries have an error
+  that is not theirs. The SDK acks a prefix only; tracked in
+  [ConduitIO/conduit#3757](https://github.com/ConduitIO/conduit/issues/3757).
 
 ### Upsert semantics (idempotent under retry)
 
@@ -187,6 +250,13 @@ config path where known, and a suggested fix.
 | `pgvector.write_failed` | The batch upsert/delete failed to execute. |
 | `pgvector.source_key_column_missing` | `sourceKeyColumn` is enabled but the configured column does not exist on the target table. |
 | `pgvector.missing_source_key` | `sourceKeyColumn` is enabled but a record carries no value for `sourceKeyMetadataKey`. |
+| `ai.vector_not_finite` | A record's vector has a NaN, +Inf or -Inf element (or a float64 that overflows float32). Raised per record before the write. |
+| `ai.vector_missing_chunk_count` | The sweep is on and a record has no `ai.chunk.index` / `ai.chunk.count`. Upgrade `ai.chunk`, or set `sweep.allowStale`. |
+| `ai.vector_invalid_chunk_metadata` | The chunk index or count is not an integer, the count is below 1, or the index is not below the count. |
+| `pgvector.chunk_index_column_missing` | `chunkIndexColumn` does not exist on the target table (Open). |
+| `pgvector.legacy_rows_unindexed` | Rows with a source key and a NULL chunk index exist (Open); the message carries the backfill statement. |
+| `pgvector.text_column_missing` | `textColumn` is set but does not exist on the target table (Open). |
+| `pgvector.missing_text_field` | `textColumn` is set and a record has no string at `textField`. |
 
 ### Example pipeline
 
@@ -198,7 +268,9 @@ CREATE TABLE docs (
   id          text PRIMARY KEY,
   embedding   vector(768),
   metadata    jsonb,
-  source_key  text
+  source_key  text,
+  chunk_index int,
+  text        text
 );
 CREATE INDEX ON docs (source_key);
 ```
@@ -224,6 +296,8 @@ pipelines:
           sourceKeyColumn: source_key
           sourceKeyMetadataKey: ai.chunk.source_key
           idMetadataKey: ai.chunk.id
+          textColumn: text
+          chunkIndexColumn: chunk_index
 ```
 
 <!-- readmegen:destination.parameters.yaml -->
@@ -248,6 +322,24 @@ pipelines:
           # Type: string
           # Required: yes
           url: ""
+          # ChunkCountMetadataKey is the record metadata key carrying the number
+          # of chunks the source record produced, set by the ai.chunk processor.
+          # Type: string
+          # Required: no
+          chunkCountMetadataKey: "ai.chunk.count"
+          # ChunkIndexColumn is the INT column that stores the chunk's 0-based
+          # index within its source record. Together with SourceKeyColumn it is
+          # what lets an update that shrinks a document delete the document's
+          # obsolete chunks (index >= ai.chunk.count) in the same transaction as
+          # the upsert. Rows with a NULL index are never deleted by the sweep.
+          # Type: string
+          # Required: no
+          chunkIndexColumn: "chunk_index"
+          # ChunkIndexMetadataKey is the record metadata key carrying the chunk
+          # index, set by the ai.chunk processor.
+          # Type: string
+          # Required: no
+          chunkIndexMetadataKey: "ai.chunk.index"
           # IDMetadataKey is the record metadata key carrying the deterministic
           # chunk id ({source_key}:{index}), set by the chunking processor
           # (default "ai.chunk.id") and preserved by the embedding processor.
@@ -286,12 +378,34 @@ pipelines:
           # Type: string
           # Required: no
           sourceKeyMetadataKey: "ai.chunk.source_key"
+          # AllowStale is a loud opt-in to run WITHOUT the stale-chunk sweep: no
+          # chunk count is required on records, the chunk index column and the
+          # legacy-row check are not enforced, and an update that shrinks a
+          # document leaves its obsolete chunks in the table, retrievable and
+          # wrong. It logs a warning on every start. Not for new pipelines.
+          # Type: bool
+          # Required: no
+          sweep.allowStale: "false"
           # Table is the target table into which embedding rows are upserted.
           # Supports a Go template evaluated per record (default: the record's
           # OpenCDC collection), matching the Postgres connector's convention.
           # Type: string
           # Required: no
           table: "{{ index .Metadata \"opencdc.collection\" }}"
+          # TextColumn is the TEXT column that receives the chunk text, read
+          # from the record payload field TextField. Leave empty (the default)
+          # to not store the text; a RAG consumer then has to join back to the
+          # source table to show a retrieved chunk. When set, a record without a
+          # string at TextField is a coded error (pgvector.missing_text_field).
+          # Type: string
+          # Required: no
+          textColumn: ""
+          # TextField is the record payload field carrying the chunk text. It is
+          # the default output field of the ai.chunk processor
+          # (".Payload.After.text"), so the default needs no change.
+          # Type: string
+          # Required: no
+          textField: "text"
           # VectorColumn is the name of the pgvector `vector` column on the
           # target table.
           # Type: string

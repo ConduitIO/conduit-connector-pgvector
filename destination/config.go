@@ -82,6 +82,52 @@ type Config struct {
 	// conflict target; when absent, Record.Key is used (slice-1 behavior),
 	// so records written outside the chunking pipeline still work.
 	IDMetadataKey string `json:"idMetadataKey" default:"ai.chunk.id"`
+
+	// TextColumn is the TEXT column that receives the chunk text, read from
+	// the record payload field TextField. Leave empty (the default) to not
+	// store the text; a RAG consumer then has to join back to the source
+	// table to show a retrieved chunk. When set, a record without a string
+	// at TextField is a coded error (pgvector.missing_text_field).
+	TextColumn string `json:"textColumn" default:""`
+	// TextField is the record payload field carrying the chunk text. It is
+	// the default output field of the ai.chunk processor
+	// (".Payload.After.text"), so the default needs no change.
+	TextField string `json:"textField" default:"text"`
+
+	// ChunkIndexColumn is the INT column that stores the chunk's 0-based
+	// index within its source record. Together with SourceKeyColumn it is
+	// what lets an update that shrinks a document delete the document's
+	// obsolete chunks (index >= ai.chunk.count) in the same transaction as
+	// the upsert. Rows with a NULL index are never deleted by the sweep.
+	ChunkIndexColumn string `json:"chunkIndexColumn" default:"chunk_index"`
+	// ChunkIndexMetadataKey is the record metadata key carrying the chunk
+	// index, set by the ai.chunk processor.
+	ChunkIndexMetadataKey string `json:"chunkIndexMetadataKey" default:"ai.chunk.index"`
+	// ChunkCountMetadataKey is the record metadata key carrying the number of
+	// chunks the source record produced, set by the ai.chunk processor.
+	ChunkCountMetadataKey string `json:"chunkCountMetadataKey" default:"ai.chunk.count"`
+
+	// Sweep configures the stale-chunk sweep.
+	Sweep SweepConfig `json:"sweep"`
+}
+
+// SweepConfig configures the stale-chunk sweep.
+type SweepConfig struct {
+	// AllowStale is a loud opt-in to run WITHOUT the stale-chunk sweep: no
+	// chunk count is required on records, the chunk index column and
+	// the legacy-row check are not enforced, and an update that shrinks a
+	// document leaves its obsolete chunks in the table, retrievable and
+	// wrong. It logs a warning on every start. Not for new pipelines.
+	AllowStale bool `json:"allowStale" default:"false"`
+}
+
+// SweepEnabled reports whether the stale-chunk sweep is on: it needs the
+// source key and chunk index columns and is switched off only by
+// sweep.allowStale.
+func (c *Config) SweepEnabled() bool {
+	return !c.Sweep.AllowStale &&
+		strings.TrimSpace(c.SourceKeyColumn) != "" &&
+		strings.TrimSpace(c.ChunkIndexColumn) != ""
 }
 
 // Validate performs config-time sanity checks and returns machine-actionable,
@@ -131,6 +177,24 @@ func (c *Config) Validate(ctx context.Context) error {
 			"\"sourceKeyMetadataKey\" must not be empty while \"sourceKeyColumn\" is set").
 			WithConfigPath("sourceKeyMetadataKey").
 			WithSuggestion("set \"sourceKeyMetadataKey\" to the metadata key carrying the source record's key (default \"ai.chunk.source_key\"), or clear \"sourceKeyColumn\" to disable source_key population")
+	}
+
+	if !c.Sweep.AllowStale && (strings.TrimSpace(c.SourceKeyColumn) == "" || strings.TrimSpace(c.ChunkIndexColumn) == "") {
+		return internal.NewCodedError(internal.CodeInvalidConfig,
+			"the stale-chunk sweep needs both \"sourceKeyColumn\" and \"chunkIndexColumn\"; without it an update that shrinks a document leaves stale chunks in the table").
+			WithConfigPath("chunkIndexColumn").
+			WithSuggestion("set both columns (defaults source_key and chunk_index), or set \"sweep.allowStale\" to true to accept stale chunks (not recommended)")
+	}
+
+	if c.TextColumn != "" && strings.TrimSpace(c.TextField) == "" {
+		return internal.NewCodedError(internal.CodeInvalidConfig, "\"textField\" must not be empty while \"textColumn\" is set").
+			WithConfigPath("textField")
+	}
+
+	if c.SweepEnabled() && (strings.TrimSpace(c.ChunkIndexMetadataKey) == "" || strings.TrimSpace(c.ChunkCountMetadataKey) == "") {
+		return internal.NewCodedError(internal.CodeInvalidConfig,
+			"\"chunkIndexMetadataKey\" and \"chunkCountMetadataKey\" must not be empty while the sweep is on").
+			WithConfigPath("chunkCountMetadataKey")
 	}
 
 	if _, err := c.TableFunction(); err != nil {

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -60,7 +61,17 @@ func embeddingRecord(op opencdc.Operation, key string, vec []float32, meta map[s
 // (sourceKeyColumn enabled) now requires on every create/update/snapshot and
 // every delete.
 func sourceKeyMeta(sourceKey string) map[string]string {
-	return map[string]string{"ai.chunk.source_key": sourceKey}
+	return chunkMeta(sourceKey, 0, 1)
+}
+
+// chunkMeta builds the full ai.chunk.* metadata contract for chunk idx of a
+// document that currently has count chunks.
+func chunkMeta(sourceKey string, idx, count int) map[string]string {
+	return map[string]string{
+		"ai.chunk.source_key": sourceKey,
+		"ai.chunk.index":      strconv.Itoa(idx),
+		"ai.chunk.count":      strconv.Itoa(count),
+	}
 }
 
 func assertCode(t *testing.T, err error, code string) {
@@ -211,7 +222,7 @@ func TestDestination_Upsert_Idempotent(t *testing.T) {
 
 	var gotMeta map[string]string
 	is.NoErr(json.Unmarshal(metaJSON, &gotMeta))
-	is.Equal(gotMeta, map[string]string{"ai.chunk.source_key": "doc1"})
+	is.Equal(gotMeta, sourceKeyMeta("doc1"))
 }
 
 // TestDestination_Delete_LegacyByID_WhenSourceKeyColumnDisabled covers the
@@ -535,7 +546,7 @@ func TestDestination_BatchAtomicRollback(t *testing.T) {
 	// present) passes, so the failure originates at Postgres — exactly the
 	// case the invariant covers.
 	_, err := conn.Exec(ctx, fmt.Sprintf(
-		`CREATE TABLE %s (id text PRIMARY KEY CHECK (id <> 'BAD'), embedding vector(4), metadata jsonb, source_key text)`,
+		`CREATE TABLE %s (id text PRIMARY KEY CHECK (id <> 'BAD'), embedding vector(4), metadata jsonb, source_key text, chunk_index int)`,
 		quoteForTest(table)))
 	is.NoErr(err)
 	t.Cleanup(func() {

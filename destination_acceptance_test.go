@@ -124,7 +124,7 @@ func (d *acceptanceDriver) GenerateRecord(t *testing.T, op opencdc.Operation) op
 	return opencdc.Record{
 		Operation: op,
 		Key:       opencdc.RawData(key),
-		Metadata:  opencdc.Metadata{"ai.chunk.source_key": key},
+		Metadata:  opencdc.Metadata{"ai.chunk.source_key": key, "ai.chunk.index": "0", "ai.chunk.count": "1"},
 		Payload: opencdc.Change{
 			After: opencdc.StructuredData{"vector": vec},
 		},
