@@ -519,3 +519,31 @@ func TestWrite_NonFinite_FirstRecord_NothingWritten(t *testing.T) {
 	assertCode(t, err, internal.CodeVectorNotFinite)
 	is.Equal(f.count(t), 0)
 }
+
+// TestTemplatedTable_LegacyRowsRefusedOnFirstWrite: a templated table name is not
+// checked at Open, so the legacy-row check must run before the first write to the
+// resolved table and refuse (fail closed), not just log.
+func TestTemplatedTable_LegacyRowsRefusedOnFirstWrite(t *testing.T) {
+	is := is.New(t)
+	f := newFixture(t)
+	f.insertLegacy(t, "doc1:0", "doc1")
+	f.insertLegacy(t, "doc1:1", "doc1")
+
+	d := f.open(t, map[string]string{"table": `{{ index .Metadata "tbl" }}`})
+	rec := chunks("doc1", 1, 1)[0]
+	rec.Metadata["tbl"] = f.table
+
+	n, err := d.Write(f.ctx, []opencdc.Record{rec})
+	is.Equal(n, 0)
+	assertCode(t, err, internal.CodeLegacyRowsUnindexed)
+	is.True(strings.Contains(err.Error(), "UPDATE"))
+	is.Equal(f.count(t), 2) // nothing written, nothing swept
+
+	// After the printed backfill the same write goes through (and is cached).
+	_, xerr := f.conn.Exec(f.ctx, backfillFrom(t, err))
+	is.NoErr(xerr)
+	n, err = d.Write(f.ctx, []opencdc.Record{rec})
+	is.NoErr(err)
+	is.Equal(n, 1)
+	is.Equal(f.ids(t, "doc1"), []string{"doc1:0"}) // sweep ran: count 1 removed doc1:1
+}

@@ -40,6 +40,10 @@ type Destination struct {
 	getTableName destination.TableFn
 
 	conn *pgx.Conn
+
+	// checkedTables caches the templated (per-record) tables whose text,
+	// chunk-index and legacy-row checks already passed. Write is single-threaded.
+	checkedTables map[string]struct{}
 }
 
 func (d *Destination) Config() sdk.DestinationConfig {
@@ -96,7 +100,7 @@ func (d *Destination) Open(ctx context.Context) error {
 
 	sdk.Logger(ctx).Warn().
 		Str("table", d.config.Table).
-		Msg("target table is templated (resolved per record); deferring vector dimension validation to the per-record write guard, and skipping the key-column, source_key-column, text-column, chunk-index-column and legacy-row (pgvector.legacy_rows_unindexed) checks entirely (no per-record backstop for them) — a missing column surfaces as a raw Postgres error on first write instead of a coded one")
+		Msg("target table is templated (resolved per record); deferring vector dimension validation to the per-record write guard; the text-column, chunk-index-column and legacy-row (pgvector.legacy_rows_unindexed) checks run on the first write to each resolved table, while the key-column and source_key-column checks have no backstop — a missing key or source_key column surfaces as a raw Postgres error on first write instead of a coded one")
 	return nil
 }
 
@@ -329,11 +333,16 @@ func (d *Destination) checkLegacyRows(ctx context.Context, table string) error {
 // record that fails validation stops preparation: the records before it are
 // written (in one transaction, with the stale-chunk sweeps) and Write returns
 // n = the number written together with that record's coded error. The SDK acks
-// batch[:n] and nacks batch[n:] with the error, in order, so the engine's
-// DLQ/stop policy sees the bad record and the records after it (not written),
-// and never a record that did not durably land (Invariants 1 and 3). The SDK
-// cannot ack a record after a failed one, so records behind a bad record are
-// nacked unwritten and replay under the engine's policy; they are not lost.
+// batch[:n] and nacks batch[n:] with that one error, so an acked record always
+// durably landed (Invariants 1 and 3) and nothing is silently lost.
+//
+// What the operator sees for a bad record (for example a NaN vector): with the
+// default DLQ policy the pipeline stops on it, and after a restart it stops on
+// the same record again until it is fixed or removed. With a DLQ window and
+// threshold above zero, the bad record is dead-lettered and so are the valid
+// records behind it in the batch, each carrying the bad record's error; they
+// were not written. The SDK acks a prefix only, so this destination cannot
+// write them and report the bad record separately. See ConduitIO/conduit#3757.
 // A failed transaction commits nothing and returns n = 0.
 func (d *Destination) Write(ctx context.Context, recs []opencdc.Record) (int, error) {
 	plan := &writePlan{batch: &pgx.Batch{}, sweeps: make(map[sweepKey]int)}
@@ -341,7 +350,7 @@ func (d *Destination) Write(ctx context.Context, recs []opencdc.Record) (int, er
 	valid := 0
 	var prepErr error
 	for _, rec := range recs {
-		if err := d.prepare(plan, rec); err != nil {
+		if err := d.prepare(ctx, plan, rec); err != nil {
 			prepErr = err
 			break
 		}
@@ -371,12 +380,21 @@ type writePlan struct {
 
 // prepare validates rec and queues its statement(s) on the plan. It queues
 // nothing when it returns an error.
-func (d *Destination) prepare(plan *writePlan, rec opencdc.Record) error {
+func (d *Destination) prepare(ctx context.Context, plan *writePlan, rec opencdc.Record) error {
 	table, err := d.getTableName(rec)
 	if err != nil {
 		return internal.NewCodedError(internal.CodeInvalidConfig, "failed to resolve target table for record").
 			WithConfigPath("table").
 			Wrapping(err)
+	}
+
+	// Templated tables cannot be checked at Open. Fail closed: check each
+	// resolved table before its first write and refuse, with the same coded
+	// errors as Open, rather than sweep around rows it cannot classify.
+	if _, static := d.staticTable(); !static {
+		if err := d.checkTemplatedTable(ctx, table); err != nil {
+			return err
+		}
 	}
 
 	switch rec.Operation {
@@ -405,6 +423,22 @@ func (d *Destination) prepare(plan *writePlan, rec opencdc.Record) error {
 		return internal.NewCodedError(internal.CodeWriteFailed,
 			fmt.Sprintf("unsupported record operation %q", rec.Operation))
 	}
+	return nil
+}
+
+// checkTemplatedTable runs the Open-time text/chunk-index/legacy-row checks for
+// a table resolved from a template, once per table (successes are cached).
+func (d *Destination) checkTemplatedTable(ctx context.Context, table string) error {
+	if _, ok := d.checkedTables[table]; ok {
+		return nil
+	}
+	if err := d.validateTextAndChunkColumns(ctx, table); err != nil {
+		return err
+	}
+	if d.checkedTables == nil {
+		d.checkedTables = make(map[string]struct{})
+	}
+	d.checkedTables[table] = struct{}{}
 	return nil
 }
 

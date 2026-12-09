@@ -79,8 +79,9 @@ Consequences, all deliberate:
   `<source_key>:<index>`, and prints a deterministic backfill statement
   (`UPDATE ... SET chunk_index = substring(id from length(source_key) + 2)::int ...`).
   Run it, restart. The connector does not rewrite rows it did not write.
-- Templated (per-record) table names cannot be checked at Open, so the column and
-  legacy-row checks are skipped for them (logged).
+- Templated (per-record) table names cannot be checked at Open. Each resolved table
+  gets the same text-column, chunk-index-column and legacy-row checks before its first
+  write (cached per table), and a failure is the same coded error on that record.
 - A document emptied to zero chunks produces no chunk records at all in
   `ai.chunk`, so the sweep has nothing to act on: see the `ai.chunk` README.
 
@@ -96,10 +97,16 @@ string at `textField` is refused with `pgvector.missing_text_field`.
 Every record is validated before anything is written. At the first invalid record
 (a NaN or infinite vector element, `ai.vector_not_finite`; a wrong dimension; a
 missing key, text or chunk metadata) the records before it are written in one
-transaction and `Write` returns their count with that record's coded error. The
-SDK acks the written prefix and nacks the bad record and every record after it, so
-the engine's DLQ or stop policy sees the bad record and the unwritten tail; records
-behind a bad record are not written in this call (the SDK acks a prefix only).
+transaction and `Write` returns their count with that record's coded error. The SDK
+acks the written prefix and nacks the rest with that one error. What you see:
+
+- **Default DLQ policy:** the pipeline stops on the bad record, and after a restart
+  stops on the same record again until it is fixed or removed.
+- **DLQ window/threshold above zero:** the bad record is dead-lettered, and so are the
+  valid records behind it in the batch, each carrying the bad record's error. They
+  were not written. Nothing is silently lost, but those DLQ entries have an error
+  that is not theirs. The SDK acks a prefix only; tracked in
+  [ConduitIO/conduit#3757](https://github.com/ConduitIO/conduit/issues/3757).
 
 ### Upsert semantics (idempotent under retry)
 
