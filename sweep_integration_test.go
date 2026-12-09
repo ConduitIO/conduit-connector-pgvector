@@ -547,3 +547,46 @@ func TestTemplatedTable_LegacyRowsRefusedOnFirstWrite(t *testing.T) {
 	is.Equal(n, 1)
 	is.Equal(f.ids(t, "doc1"), []string{"doc1:0"}) // sweep ran: count 1 removed doc1:1
 }
+
+// TestTemplatedTable_RefusedTwiceBeforeBackfill: a refused first write must not
+// mark the table as checked; a second write before the backfill is refused again.
+func TestTemplatedTable_RefusedTwiceBeforeBackfill(t *testing.T) {
+	is := is.New(t)
+	f := newFixture(t)
+	f.insertLegacy(t, "doc1:0", "doc1")
+
+	d := f.open(t, map[string]string{"table": `{{ index .Metadata "tbl" }}`})
+	rec := chunks("doc1", 1, 1)[0]
+	rec.Metadata["tbl"] = f.table
+
+	for i := 0; i < 2; i++ {
+		n, err := d.Write(f.ctx, []opencdc.Record{rec})
+		is.Equal(n, 0)
+		assertCode(t, err, internal.CodeLegacyRowsUnindexed)
+	}
+	is.Equal(f.count(t), 1)
+}
+
+// TestTemplatedTable_CheckIsPerTable: a clean table written first must not
+// exempt a different, legacy table resolved later by the same template.
+func TestTemplatedTable_CheckIsPerTable(t *testing.T) {
+	is := is.New(t)
+	clean := newFixture(t)
+	dirty := newFixture(t)
+	dirty.insertLegacy(t, "doc1:0", "doc1")
+
+	d := clean.open(t, map[string]string{"table": `{{ index .Metadata "tbl" }}`})
+	recClean := chunks("doc1", 1, 1)[0]
+	recClean.Metadata["tbl"] = clean.table
+	recDirty := chunks("doc1", 1, 1)[0]
+	recDirty.Metadata["tbl"] = dirty.table
+
+	n, err := d.Write(clean.ctx, []opencdc.Record{recClean})
+	is.NoErr(err)
+	is.Equal(n, 1)
+
+	n, err = d.Write(clean.ctx, []opencdc.Record{recDirty})
+	is.Equal(n, 0)
+	assertCode(t, err, internal.CodeLegacyRowsUnindexed)
+	is.Equal(dirty.count(t), 1)
+}
