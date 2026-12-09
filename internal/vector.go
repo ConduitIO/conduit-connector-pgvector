@@ -17,6 +17,7 @@ package internal
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -50,6 +51,19 @@ func ParseVector(v any) ([]float32, error) {
 	default:
 		return nil, fmt.Errorf("unsupported vector type %T, expected a numeric array", v)
 	}
+}
+
+// FirstNonFinite returns the index of the first NaN, +Inf or -Inf element of
+// vec and true, or -1 and false when every element is finite. It is applied
+// after conversion to float32, so a float64 above the float32 range (which
+// becomes +Inf) is caught too.
+func FirstNonFinite(vec []float32) (int, bool) {
+	for i, f := range vec {
+		if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+			return i, true
+		}
+	}
+	return -1, false
 }
 
 func toFloat32(e any) (float32, error) {

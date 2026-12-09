@@ -52,6 +52,11 @@ func validConfig() destination.Config {
 		SourceKeyColumn:      "source_key",
 		SourceKeyMetadataKey: "ai.chunk.source_key",
 		IDMetadataKey:        "ai.chunk.id",
+
+		ChunkIndexColumn:      "chunk_index",
+		ChunkIndexMetadataKey: "ai.chunk.index",
+		ChunkCountMetadataKey: "ai.chunk.count",
+		TextField:             "text",
 	}
 }
 
@@ -130,6 +135,10 @@ func TestConfig_Validate_SourceKeyColumnEmpty_Allowed(t *testing.T) {
 	is := is.New(t)
 	c := validConfig()
 	c.SourceKeyColumn = ""
+	// Without a source key there is nothing to sweep by: the loud opt-in is
+	// required, otherwise Validate refuses (fail closed).
+	is.True(c.Validate(context.Background()) != nil)
+	c.Sweep.AllowStale = true
 	is.NoErr(c.Validate(context.Background()))
 }
 

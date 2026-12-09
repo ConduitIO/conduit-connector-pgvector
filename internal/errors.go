@@ -92,6 +92,40 @@ const (
 	// silently skipping it would reopen the orphan gap design doc §5 closes,
 	// so it is a coded error rather than a silent partial write/delete.
 	CodeMissingSourceKey = "pgvector.missing_source_key"
+
+	// CodeVectorNotFinite is raised for a record whose vector has a NaN, +Inf
+	// or -Inf element (including a float64 that overflows float32). Postgres
+	// rejects such a vector, which used to fail the whole batch; it is now a
+	// per-record refusal raised before anything is written (invariant 6).
+	CodeVectorNotFinite = "ai.vector_not_finite"
+
+	// CodeMissingChunkCount is raised when the stale-chunk sweep is on and a
+	// record carries no usable ai.chunk.count (or chunk index). Without the
+	// count a shrinking update would leave stale chunks, so the connector
+	// stops instead of writing (fail closed). The opt-out is sweep.allowStale.
+	CodeMissingChunkCount = "ai.vector_missing_chunk_count"
+
+	// CodeInvalidChunkMetadata is raised when the chunk index or count
+	// metadata is not a non-negative integer, or the index is not below the
+	// count.
+	CodeInvalidChunkMetadata = "ai.vector_invalid_chunk_metadata"
+
+	// CodeLegacyRowsUnindexed is raised at Open when the sweep is on and the
+	// table holds rows with a source key and a NULL chunk index. The sweep
+	// cannot classify them and never deletes them, so they would stay stale.
+	CodeLegacyRowsUnindexed = "pgvector.legacy_rows_unindexed"
+
+	// CodeChunkIndexColumnMissing is raised at Open when the chunk index
+	// column is configured but does not exist on the target table.
+	CodeChunkIndexColumnMissing = "pgvector.chunk_index_column_missing"
+
+	// CodeTextColumnMissing is raised at Open when textColumn is configured
+	// but does not exist on the target table.
+	CodeTextColumnMissing = "pgvector.text_column_missing"
+
+	// CodeMissingTextField is raised when textColumn is configured and a
+	// record has no string at the configured text payload field.
+	CodeMissingTextField = "pgvector.missing_text_field"
 )
 
 // CodedError is a machine-actionable connector error. It carries a stable code,

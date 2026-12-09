@@ -19,6 +19,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,7 +31,15 @@ import (
 
 // ConnString is the connection string for the pgvector test database brought up
 // by test/docker-compose.yml.
-const ConnString = "postgres://conduit:conduit@127.0.0.1:5433/conduit_test?sslmode=disable"
+// PGVECTOR_TEST_URL overrides it (used to run beside other stacks on another port).
+var ConnString = connString()
+
+func connString() string {
+	if u := os.Getenv("PGVECTOR_TEST_URL"); u != "" {
+		return u
+	}
+	return "postgres://conduit:conduit@127.0.0.1:5433/conduit_test?sslmode=disable"
+}
 
 // Context returns a context with a test-scoped logger.
 func Context(_ *testing.T) context.Context {
@@ -70,7 +79,7 @@ func SetupVectorTable(ctx context.Context, t *testing.T, conn *pgx.Conn, table s
 	t.Helper()
 	is := is.New(t)
 	_, err := conn.Exec(ctx, fmt.Sprintf(
-		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text)`, table, dim))
+		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text, chunk_index int, text text)`, table, dim))
 	is.NoErr(err)
 	_, err = conn.Exec(ctx, fmt.Sprintf(`CREATE INDEX ON %q (source_key)`, table))
 	is.NoErr(err)
