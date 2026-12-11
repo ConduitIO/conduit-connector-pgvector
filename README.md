@@ -82,8 +82,10 @@ Consequences, all deliberate:
 - Templated (per-record) table names cannot be checked at Open. Each resolved table
   gets the same text-column, chunk-index-column and legacy-row checks before its first
   write (cached per table), and a failure is the same coded error on that record.
-- A document emptied to zero chunks produces no chunk records at all in
-  `ai.chunk`, so the sweep has nothing to act on: see the `ai.chunk` README.
+- A document emptied to empty or NULL text makes `ai.chunk` (v0.2.0 and later) emit one
+  delete record for the document, and the connector removes every chunk by `source_key`
+  (see "Deletes" below). With an older `ai.chunk` such a document emits nothing, so its
+  old chunks stay.
 
 ### Chunk text
 
